@@ -73,8 +73,8 @@ export class HmbLoginApplyPage {
     };
   }
 
-  async login(user) {
-    await gotoWithRetry(this.page, URLS.loginUrl, {
+  async login(user, { loginUrl = URLS.loginUrl } = {}) {
+    await gotoWithRetry(this.page, loginUrl, {
       waitUntil: 'domcontentloaded',
       timeout: runSettings.navigationTimeout,
     });
@@ -910,14 +910,14 @@ export class HmbLoginApplyPage {
     return true;
   }
 
-  async completePayment({ required = runSettings.submitPayment } = {}) {
+  async completePayment({ required = runSettings.submitPayment, feeDetailUrl = URLS.feeDetailUrl } = {}) {
     if (!required) {
       logger.warn('submitPayment=false. Payment not submitted.');
       return 'Payment skipped';
     }
 
     logger.section('Payment');
-    const payButton = await this.findPaymentAction();
+    const payButton = await this.findPaymentAction({ feeDetailUrl });
 
     await clickAndWait(this.page, payButton, { label: 'Submit Application and Pay By', timeout: 60000 });
     const transactionNumber = await this.captureTransactionNumber();
@@ -931,7 +931,7 @@ export class HmbLoginApplyPage {
     return transactionNumber;
   }
 
-  async findPaymentAction() {
+  async findPaymentAction({ feeDetailUrl = URLS.feeDetailUrl } = {}) {
     const readyTimeout = Math.max(1000, Number(runSettings.paymentReadyTimeoutMs) || 20000);
     // This is a read-only fee lookup, so retry transient statuses for a bounded
     // window. A server-side limit prevents an accidental config value from
@@ -956,7 +956,7 @@ export class HmbLoginApplyPage {
         { timeout: readyTimeout },
       ).catch(() => null);
 
-      await gotoWithRetry(this.page, URLS.feeDetailUrl, {
+      await gotoWithRetry(this.page, feeDetailUrl, {
         waitUntil: 'domcontentloaded',
         timeout: runSettings.navigationTimeout,
       });

@@ -6,12 +6,19 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { chromium } from '@playwright/test';
+import { HmbApproveApplicationPage } from '../pages/HmbApproveApplicationPage.js';
 import { HmbLoginApplyPage } from '../pages/HmbLoginApplyPage.js';
+import { HmbRenewApplicationPage } from '../pages/HmbRenewApplicationPage.js';
 import { DocumentUploadComponent } from '../pages/DocumentUploadComponent.js';
 import runSettings from '../config/runSettings.json' with { type: 'json' };
 import { check, clearBlockingOverlay, fill, gotoWithRetry, waitAfterAction } from '../utils/formActions.js';
 import { loadLoginApplyUser, registeredUserPath, saveRegisteredUser } from '../utils/userStore.js';
 import { loadApprovalTransaction, saveApplicationTransaction } from '../utils/transactionStore.js';
+import {
+  loadRenewalCertificateNumber,
+  normalizeRenewalCertificateNumber,
+  saveRenewalCertificateNumber,
+} from '../utils/renewalCertificateStore.js';
 
 test('HMB stores registered accounts separately for each browser project', () => {
   const chromiumPath = registeredUserPath('chromium');
@@ -62,6 +69,21 @@ test('HMB keeps standalone Apply and Approval inputs separate from E2E handoffs'
   assert.equal(approval.transactionNumber, '9002');
   assert.equal(approval.entityName, currentUser.entityName);
 
+  const renewalEnv = {
+    ...env,
+    HMB_TRANSACTION_PHASE: 'renewal',
+    HMB_TRANSACTION_PATH: path.join(tempDir, 'renewal-transaction.json'),
+  };
+  saveApplicationTransaction({ submitted: true, transactionNumber: '9003' }, currentUser, testInfo, { env: renewalEnv });
+  const renewalApproval = loadApprovalTransaction(testInfo, { env: renewalEnv, standaloneTransactionNumber });
+  assert.equal(renewalApproval.transactionNumber, '9003');
+  assert.equal(renewalApproval.phase, 'renewal');
+  assert.equal(renewalApproval.baseUrl, 'http://172.16.3.2/ALiSNJDOH2TESTING11.4.43.02/LoginNJ.aspx');
+  assert.throws(
+    () => loadApprovalTransaction(testInfo, { env: { ...renewalEnv, HMB_TRANSACTION_PHASE: 'initial' } }),
+    /transaction handoff is stale/,
+  );
+
   const nextRepeatEnv = { ...env, HMB_FLOW_REPEAT: '1' };
   await assert.rejects(
     () => loadLoginApplyUser(testInfo, { env: nextRepeatEnv, standaloneCredentials }),
@@ -108,14 +130,139 @@ test('HMB CLI credential override replaces the complete applicant pair only for 
   );
 });
 
+test('HMB renewal certificate comes from the initial Work Queue approval handoff', async (t) => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'hmb-renewal-certificate-'));
+  t.after(() => rm(tempDir, { recursive: true, force: true }));
+  const testInfo = { project: { name: 'chromium' } };
+  const env = {
+    HMB_FLOW_RUN_ID: 'renewal-run',
+    HMB_FLOW_REPEAT: '0',
+    HMB_RENEWAL_CERTIFICATE_PATH: path.join(tempDir, 'renewal-certificate.json'),
+  };
+
+  const saved = saveRenewalCertificateNumber('10230', '9002', testInfo, { env });
+  assert.equal(saved.certificateNumber, '10230');
+  assert.equal(saved.initialTransactionNumber, '9002');
+  assert.deepEqual(loadRenewalCertificateNumber(testInfo, { env }), {
+    certificateNumber: '10230',
+    initialTransactionNumber: '9002',
+  });
+  assert.throws(
+    () => loadRenewalCertificateNumber(testInfo, { env: { ...env, HMB_FLOW_RUN_ID: 'another-run' } }),
+    /Certificate # handoff is stale/,
+  );
+  assert.throws(() => normalizeRenewalCertificateNumber(''), /must contain digits only/);
+});
+
+test('HMB captures Certificate # from its named Work Queue column, independent of column position', async (t) => {
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const approval = new HmbApproveApplicationPage(page);
+  await page.setContent(`
+    <table>
+      <thead><tr><th>Name</th><th>TXN #</th><th>Application Type</th><th>Certificate #</th></tr></thead>
+      <tbody><tr><td>HMB Entity</td><td>6527</td><td>Initial</td><td>10230</td></tr></tbody>
+    </table>`);
+  const row = page.getByRole('row').nth(1);
+
+  assert.equal(await approval.readCertificateNumberFromRow(row, '6527', { required: true }), '10230');
+  await page.setContent(`
+    <table><thead><tr><th>TXN #</th><th>Certificate Number</th></tr></thead>
+      <tbody><tr><td>6528</td><td></td></tr></tbody></table>`);
+  await assert.rejects(
+    () => approval.readCertificateNumberFromRow(page.getByRole('row').nth(1), '6528', { required: true }),
+    /Certificate # cell is blank for initial transaction 6528/,
+  );
+});
+
+test('HMB renewal approval randomly selects only Complete or Waived Off for each visible question', async (t) => {
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const approval = new HmbApproveApplicationPage(page);
+  await page.setContent(`
+    <div role="dialog">
+      <label>Application Status<select aria-label="Application Status">
+        <option value="PEN">Pending</option><option value="APR">Approved</option>
+      </select></label>
+      <table>
+        <tbody>
+          <tr><td>Renewal insurance document</td><td><select aria-label="item-status">
+            <option value="PEN">Pending</option><option value="COMPLETE">Complete</option>
+            <option value="WAIVED">Waived Off</option></select></td></tr>
+          <tr><td>Renewal inspection</td><td><select aria-label="item-status">
+            <option value="PEN">Pending</option><option value="COMPLETE">Complete</option>
+            <option value="WAIVED">Waived Off</option></select></td></tr>
+          <tr><td>Renewal fee</td><td><select aria-label="item-status">
+            <option value="PEN">Pending</option><option value="COMPLETE" disabled>Complete</option>
+            <option value="WAIVED">Waived Off</option></select></td></tr>
+        </tbody>
+      </table>
+      <button type="button" onclick="window.approvalValues = [...document.querySelectorAll('[aria-label=item-status]')].map(select => select.value); this.closest('[role=dialog]').remove()">Save</button>
+    </div>`);
+
+  await approval.reviewChecklist({ phase: 'renewal' });
+  const values = await page.evaluate(() => window.approvalValues);
+  assert.equal(values.length, 3);
+  assert.ok(values.every(value => ['COMPLETE', 'WAIVED'].includes(value)));
+  assert.equal(values[2], 'WAIVED');
+});
+
+test('HMB renewal approval skips Pull when absent and uses it only when enabled on the exact row', async (t) => {
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const approval = new HmbApproveApplicationPage(page);
+
+  await page.setContent('<table><tbody><tr><td>Transaction 1001</td></tr></tbody></table>');
+  assert.equal(await approval.pullTransactionIfAvailable(page.getByRole('row'), '1001'), false);
+
+  await page.setContent(`<table><tbody><tr><td>Transaction 1002</td><td>
+    <button type="button" onclick="this.remove()">Pull</button></td></tr></tbody></table>`);
+  assert.equal(await approval.pullTransactionIfAvailable(page.getByRole('row'), '1002'), true);
+  assert.equal(await page.getByRole('button', { name: 'Pull' }).count(), 0);
+});
+
+test('HMB renewal generation accepts the confirmation and verifies a new history row', async (t) => {
+  const browser = await chromium.launch({ channel: 'chrome', headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const renewal = new HmbRenewApplicationPage(page);
+  await page.setContent(`
+    <h2>Renewal Notification History</h2>
+    <table>
+      <thead><tr><th>Generated On</th><th>Comments</th></tr></thead>
+      <tbody><tr><td>Earlier</td><td>Previous notification</td></tr></tbody>
+    </table>
+    <button type="button" onclick="if (confirm('Generate renewal notice?')) {
+      const row = document.createElement('tr');
+      row.innerHTML = '<td>Just now</td><td>New renewal notice</td>';
+      document.querySelector('tbody').prepend(row);
+    }">Generate</button>`);
+
+  await renewal.submitRenewalNotification();
+  assert.equal(await page.getByRole('row').count(), 3);
+  assert.match(await page.getByRole('row').nth(1).innerText(), /Just now/);
+});
+
 test('HMB CLI --list previews each flow and credential source without executing tests', () => {
   const register = '01_RegisterUser.spec.js';
   const apply = '02_LoginApply.spec.js';
   const approve = '03_ApproveApplication.spec.js';
+  const renewal = '04_RenewApplication.spec.js';
   const override = ['--LoginName=PreviewApplicant', '--password=Preview@123'];
   const cases = [
     [['--user=new'], [register, apply, approve], 'Approval: transaction from this run'],
     [['--user=existing'], [apply, approve], 'Applicant: config/LoginCredentials.js'],
+    [['initial', '--user=new'], [register, apply, approve], 'Approval: transaction from this run'],
+    [['initial', '--user=existing'], [apply, approve], 'Applicant: config/LoginCredentials.js'],
+    [['initial', '--apply'], [apply], 'Applicant: config/LoginCredentials.js'],
+    [['initial', '--regapply'], [register, apply]],
+    [['ren', '--user=new'], [register, apply, approve, renewal, approve], 'Renewal: generate notification'],
+    [['ren', '--user=existing'], [apply, approve, renewal, approve], 'Applicant: config/LoginCredentials.js'],
+    [['ren', '--apply'], [apply, approve, renewal], 'Applicant: config/LoginCredentials.js'],
+    [['ren', '--regapply'], [register, apply, approve, renewal]],
     [['--user=existing', ...override], [apply, approve], 'Applicant: command-line override'],
     [['--apply'], [apply], 'Applicant: config/LoginCredentials.js'],
     [['--apply', ...override], [apply], 'Applicant: command-line override'],
@@ -131,7 +278,7 @@ test('HMB CLI --list previews each flow and credential source without executing 
     assert.equal(result.status, 0, result.stderr);
     assert.ok(result.stdout.split(/\r?\n/).includes(`HMB serial flow: ${specs.join(' -> ')}`), result.stdout);
     assert.deepEqual([...result.stdout.matchAll(/^\s+\[chromium\].*?(\d{2}_\w+\.spec\.js):/gm)]
-      .map(match => match[1]), specs);
+      .map(match => match[1]), [...new Set(specs)]);
     if (source) assert.ok(result.stdout.includes(source), result.stdout);
     assert.doesNotMatch(result.stdout + result.stderr, /PreviewApplicant|Preview@123/);
   }
@@ -141,6 +288,8 @@ test('HMB CLI --list rejects ambiguous modes, wrong credentials and unsafe appro
   const cases = [
     [['--user=unknown'], /--user must be new or existing/],
     [['--user=existing', '--apply'], /Choose one HMB mode/],
+    [['initial', 'ren', '--user=new'], /Choose one HMB workflow/],
+    [['ren', '--reg'], /registration-only shortcut/],
     [['--reg', '--approve'], /Choose one HMB mode/],
     [['--regapply', '--spec=apply'], /Do not combine an HMB mode/],
     [['--user=new', '--LoginName=PreviewApplicant', '--password=Preview@123'], /require --user=existing or --apply/],

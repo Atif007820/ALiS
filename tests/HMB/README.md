@@ -1,13 +1,15 @@
 # HMB Playwright Framework
 
-Reusable framework for NJ Human Milk Bank registration, login/apply, and
-application approval.
+Reusable framework for NJ Human Milk Bank registration, initial application,
+renewal application, and approval.
 
-The serial end-to-end flow runs three separate tests in this order:
+Initial E2E runs three tests. Renewal E2E runs those same three stages, then
+adds the renewal application and a second approval:
 
 - `tests/01_RegisterUser.spec.js`
 - `tests/02_LoginApply.spec.js`
 - `tests/03_ApproveApplication.spec.js`
+- `tests/04_RenewApplication.spec.js`
 
 ## Main Commands
 
@@ -21,18 +23,23 @@ npm run browsers:install
 
 | Command | What runs |
 | --- | --- |
-| `npm run hmb -- --user=new` | Register, apply, approve. This is also the default for `npm run hmb`. |
-| `npm run hmb -- --user=existing` | Sign in with an existing applicant, apply, then approve the new transaction. |
-| `npm run hmb -- --apply` | Sign in with an existing applicant and apply. No approval. |
-| `npm run hmb -- --regapply` | Register and apply with the new account. No approval. |
+| `npm run hmb initial -- --user=new` | Register, apply, approve. |
+| `npm run hmb initial -- --user=existing` | Existing applicant, initial apply, approve. |
+| `npm run hmb initial -- --apply` | Existing applicant, apply only. |
+| `npm run hmb initial -- --regapply` | Register and apply, no approval. |
 | `npm run hmb -- --approve` | Approve the transaction set in `config/approvalTransacNumber.js`. |
 | `npm run hmb -- --reg` | Register only. No application or approval. |
+| `npm run hmb ren -- --user=new` | Register, initial apply and approval, renewal apply and approval. |
+| `npm run hmb ren -- --user=existing` | Existing applicant, initial apply and approval, renewal apply and approval. |
+| `npm run hmb ren -- --apply` | Existing applicant, initial apply and approval, renewal apply only. |
+| `npm run hmb ren -- --regapply` | Register, initial apply and approval, renewal apply only. |
 
 Append `--list` to preview the selected scripts without signing in, submitting
 or approving. A preview does not verify whether credentials work in ALiS.
 
 ```powershell
 npm run hmb -- --user=existing --list
+npm run hmb ren -- --user=new --list
 ```
 
 Run the local HMB runtime regression checks (no application account is created):
@@ -45,12 +52,24 @@ To preserve the default report and saved user while running an isolated
 verification, set `HMB_TEST_RESULTS_DIR`, `HMB_REPORT_DIR`, and
 `HMB_USER_DATA_FILE` to paths under `validation-runs`.
 
-The E2E command runs registration, login/apply, then approval serially for each
-selected browser. Script 02 uses the account created by Script 01. Script 03
-uses the transaction number that Script 02 captures and prints. Both handoffs
-are scoped to the current run, browser, and repeat. A missing or mismatched
-handoff stops the flow. When `submitPayment` is enabled, a missing payment action
-or transaction confirmation fails Script 02.
+Initial runs use the account created by Script 01 when registering. Renewal runs
+first complete the initial application/approval, generate a Renewal Notification,
+then sign in as the same applicant and run Script 04. Each application phase
+captures a separate transaction for its matching approval; handoffs are scoped
+to the current run, browser, repeat, and phase. A missing or mismatched handoff
+stops the flow. When `submitPayment` is enabled, missing payment actions or
+transaction confirmations fail the submitting script.
+
+After initial approval, the framework reads Certificate # from the exact
+matching Work Queue search-result row and saves it in a run-scoped handoff.
+The renewal notice uses that captured value for both new and existing
+applicants. It does not use the sample codegen number or a manually entered
+certificate number.
+
+Renewal approval searches the exact transaction directly and uses a Pull action
+only if an enabled Pull control is present on that row. It reads whatever
+checklist questions are displayed and randomly selects Complete or Waived Off
+for each question. Initial approval keeps its existing named checklist rules.
 
 For a headless run with the current `headless: true` setting, omit `--headed`.
 HMB uses the TEST application only. Use `--project=chromium` to select a browser.
@@ -70,6 +89,8 @@ Set both `loginName` and `password` in `config/LoginCredentials.js` for
 ```powershell
 npm run hmb -- --user=existing --LoginName=ExampleUser --password='ExamplePassword' --list
 npm run hmb -- --apply --LoginName=ExampleUser --password='ExamplePassword' --list
+npm run hmb ren -- --user=existing --LoginName=ExampleUser --password='ExamplePassword' --list
+npm run hmb ren -- --apply --LoginName=ExampleUser --password='ExamplePassword' --list
 ```
 
 Remove `--list` to execute. Prefer the config file for real passwords, since
@@ -97,7 +118,7 @@ Use one mode at a time; do not combine a mode flag with `--spec`.
 
 ## Editable Files
 
-- `config/urls.js` - login and fee detail URLs.
+- `config/urls.js` - shared login and fee detail URLs for initial and renewal flows.
 - `config/runSettings.json` - headless/headed defaults, timeouts, report behavior.
 - Payment recovery controls: `paymentReadyTimeoutMs`, `paymentApiRetries`, `paymentRetryDelayMs`, `paymentRetryMaxDelayMs`, and `paymentRetryJitterMs` in `config/runSettings.json`. Transient API errors use bounded exponential backoff, add jitter to spread concurrent retries, and honor `Retry-After` when provided. The default is 8 retries (9 total attempts), with a hard cap of 10 retries.
 - Navigation recovery controls: `navigationRetries`, `navigationRetryDelayMs`, and `navigationRetryMaxDelayMs` in `config/runSettings.json` retry transient browser network errors with capped exponential backoff.

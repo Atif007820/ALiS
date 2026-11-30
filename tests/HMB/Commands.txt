@@ -16,18 +16,27 @@ Main Commands
 -------------
 Run npm run hmb from the workspace root or the HMB framework folder.
 
-Register -> Apply -> Approve (also the default for npm run hmb):
-  npm run hmb -- --user=new
-Existing applicant -> Apply -> Approve:
-  npm run hmb -- --user=existing
-Existing applicant -> Apply only:
-  npm run hmb -- --apply
-Register -> Apply only:
-  npm run hmb -- --regapply
+Initial: Register -> Apply -> Approve:
+  npm run hmb initial -- --user=new
+Initial: Existing applicant -> Apply -> Approve:
+  npm run hmb initial -- --user=existing
+Initial: Existing applicant -> Apply only:
+  npm run hmb initial -- --apply
+Initial: Register -> Apply only:
+  npm run hmb initial -- --regapply
 Approve an already submitted transaction:
   npm run hmb -- --approve
 Register only:
   npm run hmb -- --reg
+
+Renewal: Register -> Initial Apply -> Initial Approve -> Renewal Apply -> Renewal Approve:
+  npm run hmb ren -- --user=new
+Renewal: Existing applicant -> Initial Apply -> Initial Approve -> Renewal Apply -> Renewal Approve:
+  npm run hmb ren -- --user=existing
+Renewal: Existing applicant -> Initial Apply -> Initial Approve -> Renewal Apply only:
+  npm run hmb ren -- --apply
+Renewal: Register -> Initial Apply -> Initial Approve -> Renewal Apply only:
+  npm run hmb ren -- --regapply
 
 Account and Transaction Inputs
 ------------------------------
@@ -45,14 +54,34 @@ To override the transaction for one run (example; remove --list to approve):
   npm run hmb -- --approve --TransacNum=2733 --list
 The legacy --transaction and --transaction-number flags still work.
 When a flow includes both Apply and Approve, only the transaction captured
-in that run is approved. Account and transaction handoffs are scoped to the
-current run, project, and repeat.
+for that phase is approved. Initial and renewal transactions use separate
+handoffs, scoped to the current run, project, and repeat.
+
+Renewal Certificate Number
+--------------------------
+After the initial application is approved, Script 03 reads Certificate # from
+the exact matching Work Queue result row. It saves a run-scoped handoff that
+Script 04 uses for Renewal Notification, for both new and existing applicants.
+The sample codegen number 10224 is never used. Initial and renewal flows share
+the loginUrl and feeDetailUrl entries in config\urls.js.
+Renewal approval checks the exact transaction row and uses Pull only when an
+enabled Pull action is shown. It reads the displayed renewal questions and
+randomly selects Complete or Waived Off for each one.
 
 Preview and Reports
 -------------------
 Append --list to any mode to check command selection without logging in or
 submitting anything:
   npm run hmb -- --regapply --list
+  npm run hmb initial -- --user=new --list
+  npm run hmb initial -- --user=existing --list
+  npm run hmb initial -- --apply --list
+  npm run hmb initial -- --regapply --list
+  npm run hmb ren -- --user=new --list
+  npm run hmb ren -- --user=existing --list
+  npm run hmb ren -- --apply --list
+  npm run hmb ren -- --regapply --list
+  npm run hmb ren -- --apply --LoginName=ExampleUser --password='ExamplePassword' --list
   npm run hmb:list
   npm run report
 
@@ -81,9 +110,10 @@ Current Test Files
 tests\01_RegisterUser.spec.js   Register only
 tests\02_LoginApply.spec.js     Apply using the configured or current run account
 tests\03_ApproveApplication.spec.js  Approval only or final E2E stage
+tests\04_RenewApplication.spec.js   Generate notification and apply for renewal
 
 
-Run All HMB Tests
+Run Initial E2E
 -----------------
 npm run hmb -- --project=chromium --headed
 

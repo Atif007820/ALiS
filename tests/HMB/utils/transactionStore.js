@@ -15,6 +15,7 @@ function identity(testInfo, env) {
     runId: env.HMB_FLOW_RUN_ID || '',
     project: testInfo?.project?.name || '',
     repeatIndex: Number(env.HMB_FLOW_REPEAT ?? testInfo?.repeatEachIndex ?? 0),
+    phase: env.HMB_TRANSACTION_PHASE || 'initial',
     baseUrl: URLS.loginUrl,
   };
 }

@@ -21,16 +21,31 @@ const flowSpecs = [
   'tests/01_RegisterUser.spec.js',
   'tests/02_LoginApply.spec.js',
   'tests/03_ApproveApplication.spec.js',
+  'tests/04_RenewApplication.spec.js',
 ];
+const [registerSpec, applySpec, approveSpec, renewalSpec] = flowSpecs;
+const initialSpecs = [registerSpec, applySpec, approveSpec];
 const userModes = {
-  new: flowSpecs,
-  existing: flowSpecs.slice(1),
+  initial: {
+    new: initialSpecs,
+    existing: initialSpecs.slice(1),
+  },
+  ren: {
+    new: [...initialSpecs, renewalSpec, approveSpec],
+    existing: [applySpec, approveSpec, renewalSpec, approveSpec],
+  },
 };
 const actionModes = {
-  '--reg': [flowSpecs[0]],
-  '--apply': [flowSpecs[1]],
-  '--regapply': flowSpecs.slice(0, 2),
-  '--approve': [flowSpecs[2]],
+  '--reg': [registerSpec],
+  initial: {
+    '--apply': [applySpec],
+    '--regapply': [registerSpec, applySpec],
+    '--approve': [approveSpec],
+  },
+  ren: {
+    '--apply': [applySpec, approveSpec, renewalSpec],
+    '--regapply': [registerSpec, applySpec, approveSpec, renewalSpec],
+  },
 };
 
 try {
@@ -63,6 +78,9 @@ try {
     if (options.specs.includes(flowSpecs[2])) {
       console.log(options.specs.includes(flowSpecs[1]) ? 'Approval: transaction from this run'
         : options.rawTransaction ? `Approval: command-line transaction (${transactionNumber})` : 'Approval: config/approvalTransacNumber.js');
+    }
+    if (options.specs.includes(renewalSpec)) {
+      console.log('Renewal: generate notification, then apply using the same applicant.');
     }
 
     if (options.listOnly) {
@@ -113,6 +131,8 @@ async function runTarget(target, targetIndex, options, transactionNumber, blobRo
   const includesRegister = options.specs.includes(flowSpecs[0]);
   const includesApply = options.specs.includes(flowSpecs[1]);
   const includesApproval = options.specs.includes(flowSpecs[2]);
+  const renewalIndex = options.specs.indexOf(renewalSpec);
+  const includesRenewal = renewalIndex >= 0;
   const registrationPath = includesRegister && includesApply ? path.join(handoffDir, 'registration.json') : '';
   const targetEnv = {
     ...process.env,
@@ -122,8 +142,10 @@ async function runTarget(target, targetIndex, options, transactionNumber, blobRo
     HMB_FLOW_REPEAT: String(target.repeatIndex),
     HMB_LOGIN_SOURCE: registrationPath ? 'current-run' : 'standalone',
     HMB_REGISTRATION_PATH: registrationPath,
-    HMB_TRANSACTION_PATH: path.join(handoffDir, 'transaction.json'),
-    HMB_TRANSACTION_SOURCE: includesApply && includesApproval ? 'current-run' : 'standalone',
+    HMB_RENEWAL_CERTIFICATE_PATH: includesRenewal ? path.join(handoffDir, 'renewal-certificate.json') : '',
+    HMB_TRANSACTION_PATH: '',
+    HMB_TRANSACTION_SOURCE: 'standalone',
+    HMB_TRANSACTION_PHASE: 'initial',
     HMB_TRANSACTION_NUMBER: includesApply ? '' : transactionNumber || '',
     HMB_TEST_RESULTS_DIR: path.join(targetDir, 'artifacts'),
     HMB_REPORT_DIR: path.join(targetDir, 'html-report'),
@@ -131,6 +153,14 @@ async function runTarget(target, targetIndex, options, transactionNumber, blobRo
 
   console.log(`\nStarting HMB flow: ${label}`);
   for (const [specIndex, spec] of options.specs.entries()) {
+    const renewalPhase = includesRenewal && specIndex >= renewalIndex;
+    const phaseSpecs = renewalPhase
+      ? options.specs.slice(renewalIndex)
+      : options.specs.slice(0, includesRenewal ? renewalIndex : options.specs.length);
+    const phaseHasHandoff = (phaseSpecs.includes(applySpec) || phaseSpecs.includes(renewalSpec))
+      && phaseSpecs.includes(approveSpec);
+    const phase = renewalPhase ? 'renewal' : 'initial';
+    const transactionPath = path.join(handoffDir, `${phase}-transaction.json`);
     const blobFile = path.join(blobRoot, 'blob-reports', `${targetIndex + 1}-${specIndex + 1}-${target.project}-r${target.repeatIndex + 1}.zip`);
     fs.mkdirSync(path.dirname(blobFile), { recursive: true });
     const commandArgs = [
@@ -141,7 +171,7 @@ async function runTarget(target, targetIndex, options, transactionNumber, blobRo
       '--workers=1',
       '--retries=0',
       '--reporter=blob,line',
-      `--output=${path.join(targetDir, 'artifacts', path.basename(spec, '.spec.js'))}`,
+      `--output=${path.join(targetDir, 'artifacts', `${String(specIndex + 1).padStart(2, '0')}-${path.basename(spec, '.spec.js')}`)}`,
       ...options.playwrightArgs,
       spec,
     ];
@@ -150,12 +180,17 @@ async function runTarget(target, targetIndex, options, transactionNumber, blobRo
       cwd: frameworkRoot,
       env: {
         ...targetEnv,
-        ...(spec === flowSpecs[1] && options.applicantEnv),
+        HMB_TRANSACTION_PATH: transactionPath,
+        HMB_TRANSACTION_PHASE: phase,
+        HMB_TRANSACTION_SOURCE: phaseHasHandoff ? 'current-run' : 'standalone',
+        HMB_TRANSACTION_NUMBER: includesApply ? '' : transactionNumber || '',
+        ...([applySpec, renewalSpec].includes(spec) && options.applicantEnv),
         PLAYWRIGHT_BLOB_OUTPUT_FILE: blobFile,
       },
       stdio: 'inherit',
     });
-    if (registrationPath && (spec === flowSpecs[1] || result.status !== 0)) {
+    const registrationConsumed = spec === (includesRenewal ? renewalSpec : applySpec);
+    if (registrationPath && (registrationConsumed || result.status !== 0)) {
       try {
         fs.rmSync(registrationPath, { force: true });
       } catch (error) {
@@ -181,6 +216,8 @@ function parseArgs(args) {
   let reportOnly = false;
   let serveReportOnly = false;
   let rawTransaction = '';
+  let workflow = 'initial';
+  let workflowSelected = false;
   let requestedSpecs;
   let loginName;
   let password;
@@ -192,14 +229,26 @@ function parseArgs(args) {
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (arg === '--') continue;
+    if (!arg.startsWith('-') && ['initial', 'ren'].includes(arg.toLowerCase())) {
+      const nextWorkflow = arg.toLowerCase();
+      if (workflowSelected) throw new Error('Choose one HMB workflow: initial or ren.');
+      workflow = nextWorkflow;
+      workflowSelected = true;
+      continue;
+    }
     if (arg === '--list') { listOnly = true; continue; }
     if (arg === '--report') { reportOnly = true; continue; }
     if (arg === '--serve-report') { serveReportOnly = true; continue; }
 
     const equals = arg.indexOf('=');
     const flag = (equals === -1 ? arg : arg.slice(0, equals)).toLowerCase();
-    if (Object.hasOwn(actionModes, flag) && equals === -1) {
-      selectMode(actionModes[flag]);
+    if (flag === '--reg' && equals === -1) {
+      if (workflowSelected && workflow !== 'initial') throw new Error('--reg is a registration-only shortcut. Use --regapply for the renewal workflow.');
+      selectMode(actionModes['--reg']);
+      continue;
+    }
+    if (Object.hasOwn(actionModes[workflow], flag) && equals === -1) {
+      selectMode(actionModes[workflow][flag]);
       continue;
     }
     if (flag === '--user' || flag === '--loginname' || flag === '--password') {
@@ -210,8 +259,8 @@ function parseArgs(args) {
       if (equals === -1) index += 1;
       if (flag === '--user') {
         const user = value.trim().toLowerCase();
-        if (!Object.hasOwn(userModes, user)) throw new Error('--user must be new or existing.');
-        selectMode(userModes[user]);
+        if (!Object.hasOwn(userModes[workflow], user)) throw new Error('--user must be new or existing.');
+        selectMode(userModes[workflow][user]);
       } else if (flag === '--loginname') {
         loginName = value;
       } else {
@@ -284,13 +333,17 @@ function parseArgs(args) {
   if ((reportOnly || serveReportOnly) && (requestedSpecs || loginName !== undefined || password !== undefined || rawTransaction)) {
     throw new Error('Report commands do not accept HMB modes, applicant credentials, or transaction numbers.');
   }
-  const specs = requestedSpecs ?? (selectedSpecs.length ? orderSpecs(selectedSpecs) : flowSpecs);
+  if (workflow === 'initial' && !workflowSelected) {
+    requestedSpecs = requestedSpecs || (selectedSpecs.length ? orderSpecs(selectedSpecs) : null);
+  }
+  const specs = requestedSpecs ?? (selectedSpecs.length ? orderSpecs(selectedSpecs) : initialSpecs);
   const projectTargets = [...new Set(projects.length ? projects.map(normalizeProject) : [runSettings.defaultProject || 'chromium'])];
   for (const project of projectTargets) {
     if (!knownProjects.includes(project)) throw new Error(`Unknown HMB project "${project}". Use ${knownProjects.join(', ')}.`);
   }
   return {
     specs,
+    workflow,
     projects: projectTargets,
     repeat,
     listOnly,
@@ -308,9 +361,9 @@ function parseArgs(args) {
 function addSpec(selectedSpecs, value) {
   const normalized = String(value || '').trim().replaceAll('\\', '/').toLowerCase();
   const aliases = {
-    all: flowSpecs,
-    e2e: flowSpecs,
-    serial: flowSpecs,
+    all: initialSpecs,
+    e2e: initialSpecs,
+    serial: initialSpecs,
     register: [flowSpecs[0]],
     registration: [flowSpecs[0]],
     '01': [flowSpecs[0]],
@@ -325,6 +378,10 @@ function addSpec(selectedSpecs, value) {
     approval: [flowSpecs[2]],
     '03': [flowSpecs[2]],
     '03_approveapplication': [flowSpecs[2]],
+    renew: [renewalSpec],
+    renewal: [renewalSpec],
+    '04': [renewalSpec],
+    '04_renewapplication': [renewalSpec],
   };
   const key = path.basename(normalized).replace(/\.spec\.[cm]?[jt]s$/i, '').replace(/\.js$/i, '');
   const matched = aliases[normalized] || aliases[key];

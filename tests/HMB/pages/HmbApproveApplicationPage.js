@@ -1,8 +1,10 @@
 import { expect } from '@playwright/test';
+import { randomInt } from 'node:crypto';
 import runSettings from '../config/runSettings.json' with { type: 'json' };
 import { HmbLoginApplyPage } from './HmbLoginApplyPage.js';
 import { readEntityNames } from '../utils/entityNames.js';
 import { normalizeTransactionNumber } from '../utils/transactionStore.js';
+import { logger } from '../utils/logger.js';
 
 const APPROVAL_CHECKLIST = [
   { name: /All Additional Supporting Document\(s\)/i, status: 'CPT' },
@@ -88,16 +90,19 @@ export class HmbApproveApplicationPage {
 
   async approveApplication(application) {
     const row = await this.openTransaction(application);
-    await this.reviewChecklist();
+    await this.reviewChecklist({ phase: application.phase });
     return row.entityName;
   }
 
-  async openTransaction({ transactionNumber, entityName }) {
+  async openTransaction({ transactionNumber, entityName, phase = 'initial' }) {
     const number = normalizeTransactionNumber(transactionNumber);
     await this.transactionField.fill(number);
     await expect(this.transactionField).toHaveValue(number);
     await this.searchButton.click();
-    const row = await this.findExactTransactionRow(number);
+    let row = await this.findExactTransactionRow(number);
+    if (phase === 'renewal' && await this.pullTransactionIfAvailable(row, number)) {
+      row = await this.findExactTransactionRow(number);
+    }
 
     let applicantLink;
     if (entityName) {
@@ -109,9 +114,83 @@ export class HmbApproveApplicationPage {
     }
     const matchedEntityName = (await applicantLink.innerText()).trim();
     if (!matchedEntityName) throw new Error(`Transaction ${number} has an empty applicant link.`);
+    const certificateNumber = await this.readCertificateNumberFromRow(row, number, {
+      required: phase === 'initial' && Boolean(process.env.HMB_RENEWAL_CERTIFICATE_PATH),
+    });
     await applicantLink.click();
     await expect(this.reviewDialog).toBeVisible({ timeout: runSettings.navigationTimeout });
-    return { entityName: matchedEntityName, ...await readEntityNames(this.reviewDialog) };
+    return { entityName: matchedEntityName, certificateNumber, ...await readEntityNames(this.reviewDialog) };
+  }
+
+  async readCertificateNumberFromRow(row, transactionNumber, { required = false } = {}) {
+    const result = await row.evaluate((resultRow) => {
+      const normalize = (value) => String(value ?? '').replace(/\s+/g, ' ').trim();
+      const isCertificateHeader = (value) => /^Certificate\s*(?:#|Number|No\.?)?(?:\s+Filter)?\s*:?$/i.test(normalize(value));
+      const table = resultRow.closest('table');
+      const grid = resultRow.closest('[role="grid"], [role="treegrid"]');
+      let headers;
+      let cells;
+
+      if (table) {
+        headers = [...table.querySelectorAll('thead th, thead [role="columnheader"]')];
+        if (!headers.length) headers = [...table.querySelectorAll('th[scope="col"], [role="columnheader"]')];
+        cells = [...resultRow.children]
+          .filter((cell) => /^(TD|TH)$/.test(cell.tagName) || cell.getAttribute('role') === 'gridcell');
+      } else if (grid) {
+        headers = [...grid.querySelectorAll('[role="columnheader"]')];
+        cells = [...resultRow.children]
+          .filter((cell) => ['gridcell', 'cell'].includes(cell.getAttribute('role')));
+      } else {
+        return { error: 'The matching Work Queue result is not in a table or accessible grid.' };
+      }
+
+      const matches = headers.filter((cell) => isCertificateHeader(cell.innerText || cell.textContent));
+      if (matches.length !== 1) {
+        return { error: `Expected one Certificate # column in Work Queue results; found ${matches.length}.` };
+      }
+
+      const header = matches[0];
+      const ariaColumn = header.getAttribute('aria-colindex');
+      let targetCell;
+      if (ariaColumn) {
+        targetCell = cells.find((cell) => cell.getAttribute('aria-colindex') === ariaColumn);
+      } else {
+        const headerRow = header.closest('tr, [role="row"]');
+        if (!headerRow) return { error: 'The Certificate # header is not associated with a Work Queue header row.' };
+        const headerCells = [...headerRow.children].filter((cell) => (
+          /^(TH|TD)$/.test(cell.tagName) || ['columnheader', 'gridcell', 'cell'].includes(cell.getAttribute('role'))
+        ));
+        let targetColumn = 0;
+        for (const cell of headerCells) {
+          if (cell === header) break;
+          targetColumn += Math.max(1, Number(cell.getAttribute('colspan')) || 1);
+        }
+        let currentColumn = 0;
+        targetCell = cells.find((cell) => {
+          const span = Math.max(1, Number(cell.getAttribute('colspan')) || 1);
+          const containsColumn = targetColumn >= currentColumn && targetColumn < currentColumn + span;
+          currentColumn += span;
+          return containsColumn;
+        });
+      }
+
+      if (!targetCell) return { error: 'Could not map the Certificate # header to the matching Work Queue result cell.' };
+      return { value: normalize(targetCell.innerText || targetCell.textContent) };
+    });
+
+    if (result.error) {
+      if (required) throw new Error(`Could not capture Certificate # for initial transaction ${transactionNumber}: ${result.error}`);
+      logger.warn(`Could not capture Certificate # for transaction ${transactionNumber}: ${result.error}`);
+      return '';
+    }
+    const certificateNumber = String(result.value ?? '').trim();
+    if (!certificateNumber && required) {
+      throw new Error(`The Certificate # cell is blank for initial transaction ${transactionNumber}; renewal cannot continue.`);
+    }
+    if (required && certificateNumber && !/^\d+$/.test(certificateNumber)) {
+      throw new Error(`Certificate # for transaction ${transactionNumber} is not numeric: "${certificateNumber}".`);
+    }
+    return certificateNumber;
   }
 
   async findStandaloneApplicantLink(row, transactionNumber) {
@@ -238,27 +317,44 @@ export class HmbApproveApplicationPage {
     return this.queueRows.nth(matches[0]);
   }
 
-  async reviewChecklist() {
-    for (const item of APPROVAL_CHECKLIST) {
-      const rows = this.reviewDialog.getByRole('row', { name: item.name }).filter({ visible: true });
-      await expect(rows, `Expected one checklist row matching ${item.name}`)
-        .toHaveCount(1, { timeout: runSettings.defaultTimeout });
-      const status = rows.getByLabel('item-status', { exact: true });
-      await status.selectOption(item.status);
-      await expect(status).toHaveValue(item.status);
+  async pullTransactionIfAvailable(row, transactionNumber) {
+    const action = row.getByRole('button', { name: /^Pull$/i })
+      .or(row.getByRole('link', { name: /^Pull$/i }))
+      .filter({ visible: true });
+    const count = await action.count();
+    if (count === 0) {
+      logger.info(`Renewal transaction ${transactionNumber} is already available; no Pull action is shown.`);
+      return false;
     }
+    if (count !== 1) throw new Error(`Renewal transaction ${transactionNumber} has ${count} Pull actions; refusing an ambiguous action.`);
+    if (!(await action.isEnabled().catch(() => false))) {
+      logger.info(`Renewal transaction ${transactionNumber} has no enabled Pull action; continuing with the visible queue row.`);
+      return false;
+    }
+    await action.click();
+    await expect.poll(async () => (await action.count()) === 0 || !(await action.isVisible().catch(() => false)), {
+      message: `Pull action for renewal transaction ${transactionNumber} should complete`,
+      timeout: runSettings.navigationTimeout,
+    }).toBe(true);
+    logger.info(`Pulled renewal transaction ${transactionNumber} because the queue exposed an enabled Pull action.`);
+    return true;
+  }
+
+  async reviewChecklist({ phase = 'initial' } = {}) {
+    if (phase === 'renewal') await this.reviewRenewalChecklist();
+    else await this.reviewInitialChecklist();
 
     const checklistRows = this.reviewDialog.getByRole('row')
       .filter({ has: this.page.getByLabel('item-status', { exact: true }), visible: true });
     for (let index = 0, count = await checklistRows.count(); index < count; index += 1) {
       const row = checklistRows.nth(index);
       const status = row.getByLabel('item-status', { exact: true });
-      const value = await status.inputValue();
-      if (!['CPT', 'WOF'].includes(value)) {
+      const selectedLabel = (await status.locator('option:checked').textContent() || '').replace(/\s+/g, ' ').trim();
+      if (!/^(?:Complete|Waived Off)$/i.test(selectedLabel)) {
         const description = (await row.innerText()).replace(/\s+/g, ' ').trim().slice(0, 180);
         throw new Error(
-          `Cannot set Application Status to APR: checklist row "${description}" remains ${value || 'unset'}. `
-          + 'Only Complete (CPT) or Waived off (WOF) checklist rows can be approved.',
+          `Cannot set Application Status to APR: checklist row "${description}" remains ${selectedLabel || 'unset'}. `
+          + 'Every checklist row must be Complete (CPT) or Waived Off (WOF) before approval.',
         );
       }
     }
@@ -284,6 +380,45 @@ export class HmbApproveApplicationPage {
       }
     } finally {
       this.page.off('dialog', acceptSaveConfirmation);
+    }
+  }
+
+  async reviewInitialChecklist() {
+    for (const item of APPROVAL_CHECKLIST) {
+      const rows = this.reviewDialog.getByRole('row', { name: item.name }).filter({ visible: true });
+      await expect(rows, `Expected one checklist row matching ${item.name}`)
+        .toHaveCount(1, { timeout: runSettings.defaultTimeout });
+      const status = rows.getByLabel('item-status', { exact: true });
+      await status.selectOption(item.status);
+      await expect(status).toHaveValue(item.status);
+    }
+  }
+
+  async reviewRenewalChecklist() {
+    const rows = this.reviewDialog.getByRole('row')
+      .filter({ has: this.page.getByLabel('item-status', { exact: true }), visible: true });
+    await expect(rows, 'Renewal approval should expose at least one checklist question')
+      .not.toHaveCount(0, { timeout: runSettings.defaultTimeout });
+
+    for (let index = 0, count = await rows.count(); index < count; index += 1) {
+      const row = rows.nth(index);
+      const status = row.getByLabel('item-status', { exact: true });
+      const options = await status.locator('option').evaluateAll(items => items.map(option => ({
+        label: option.label.replace(/\s+/g, ' ').trim(),
+        value: option.value,
+        disabled: option.disabled,
+      })));
+      const eligible = options.filter(option => (
+        !option.disabled && /^(?:Complete|Waived Off)$/i.test(option.label)
+      ));
+      if (!eligible.length) {
+        const description = (await row.innerText()).replace(/\s+/g, ' ').trim().slice(0, 180);
+        throw new Error(`Renewal checklist question "${description}" offers no Complete or Waived Off option.`);
+      }
+      const selected = eligible[randomInt(eligible.length)];
+      await status.selectOption(selected.value);
+      await expect(status).toHaveValue(selected.value);
+      logger.info(`Renewal checklist ${(await row.innerText()).replace(/\s+/g, ' ').trim().slice(0, 100)}: selected ${selected.label}.`);
     }
   }
 }
