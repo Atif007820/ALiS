@@ -1973,7 +1973,7 @@ async function expectedValueForAction(locator, action, context) {
 }
 
 function actionDescription(action) {
-  return action.selector || action.label || action.name || action.type;
+  return action.description || action.selector || action.label || action.name || action.type;
 }
 
 function escapeRegExp(value) {

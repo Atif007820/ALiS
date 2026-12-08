@@ -447,7 +447,15 @@ export function buildConveyanceRunData(testData, userType) {
       { type: 'textbox', name: 'City', value: city },
       { type: 'selectByLabel', label: 'State/Province', value: pick(testData.usStates) },
       { type: 'textbox', name: 'Zip', value: zip() },
-      { type: 'textbox', name: 'Primary Phone #', exact: true, value: phone() },
+      // The textbox's accessible name can briefly disappear during the
+      // Angular form refresh. Use the primary-mailing-phone id pattern, with
+      // its exact aria label as a fallback across ALiS builds.
+      {
+        type: 'locatorFill',
+        description: 'Primary Phone #',
+        selector: 'input[id^="txtPrimaryPhone"], input[aria-label="Primary Phone #"]',
+        value: phone(),
+      },
       { type: 'textbox', name: 'Primary E-mail', value: testData.primaryEmail },
       { type: 'textbox', name: 'Alternate E-mail', value: testData.alternateEmail },
     ],
