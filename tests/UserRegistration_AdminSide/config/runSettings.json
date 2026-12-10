@@ -1,0 +1,28 @@
+{
+  "globalVersionOverride": {
+    "enabled": true,
+    "version": "11.4.43.05"
+  },
+  "testTimeoutMs": 600000,
+  "expectTimeoutMs": 100000,
+  "actionTimeoutMs": 30000,
+  "navigationTimeoutMs": 150000,
+  "defaultProject": "chromium",
+  "fullyParallel": false,
+  "workers": 1,
+  "parallelWorkers": 4,
+  "ciWorkers": 3,
+  "headless": true,
+  "slowMo": 0,
+  "maximizeWindow": true,
+  "viewport": null,
+  "video": "retain-on-failure",
+  "openPlaywrightReport": true,
+  "retries": 0,
+  "retryLimit": 3,
+  "profileRetryLimit": 5,
+  "validationRetryLimit": 3,
+  "formStabilityRetryLimit": 3,
+  "openExcelReport": false,
+  "logLevel": "info"
+}

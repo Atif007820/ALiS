@@ -1,0 +1,24 @@
+{
+  "name": "alis-user-registration-admin-side",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Configurable ALiS Playwright registration framework.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "register": "node ./tools/register.js",
+    "register:list": "node ./tools/register.js --list",
+    "validate": "node ./tools/validate.js",
+    "report": "playwright show-report playwright-report",
+    "browsers:install": "playwright install chromium"
+  },
+  "dependencies": {
+    "@faker-js/faker": "^9.9.0",
+    "exceljs": "^4.4.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.60.0"
+  }
+}

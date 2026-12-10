@@ -41,6 +41,7 @@ export async function createEntity(page, { businessUnit, entityName, onEntityChe
         ...(businessUnit.beforeCreateSaveActions || []),
       ],
       actionContext,
+      { attempts: Number(businessUnit.fieldStabilityRetryLimit || 3) },
     );
   };
   const prepareCreateFormForSave = async () => {
@@ -110,7 +111,7 @@ export async function createEntity(page, { businessUnit, entityName, onEntityChe
 
   if (!workspaceReady && !createdReference.entityId) {
     const diagnostics = await capturePostCreateDiagnostics(page);
-    logger.info(`Create Save did not expose a persisted profile signal. ${diagnostics}`);
+    logger.info(`Save did not expose a persisted registration signal. ${diagnostics}`);
   }
 
   return {
@@ -135,7 +136,7 @@ async function openCreatedProfileFromSuccessPage(page, entityName) {
 
   const editLink = page.getByRole('link', { name: 'Edit', exact: true }).first();
   if (!await clickIfVisible(editLink)) {
-    logger.info('Post-create success page was detected, but its Edit link was not available; Modify search will be used.');
+    logger.info('The Save confirmation appeared without its Edit link; follow-up search will be used.');
     return false;
   }
 
@@ -146,7 +147,7 @@ async function openCreatedProfileFromSuccessPage(page, entityName) {
   });
 
   if (ready) {
-    logger.info(`Opened the newly saved profile directly from the post-create Edit link: ${entityName}`);
+    logger.info(`Opened the saved registration from the confirmation link: ${entityName}`);
   }
 
   return ready;
@@ -185,14 +186,10 @@ async function capturePostCreateDiagnostics(page) {
 }
 
 async function assertCreateSaveDidNotShowValidationErrors(page) {
-  const validation = await page.evaluate(() => {
-    const text = String(document.body?.innerText || '').replace(/\s+/g, ' ').trim();
-    const match = text.match(/Please review following errors and correct them\.\s*(.*?)(?:Application Details|Facility Information|Mailing Address|$)/i);
-    return match?.[1]?.trim() || '';
-  }).catch(() => '');
+  const pageState = await page.evaluate(inspectCreatePage).catch(() => null);
 
-  if (validation) {
-    throw new Error(`Create entity was not saved. Validation error: ${validation}`);
+  if (pageState?.status === 'validation') {
+    throw new Error(`Registration was not saved. Validation error: ${pageState.message}`);
   }
 }
 
@@ -250,7 +247,7 @@ async function selectCreateBusinessUnit(page, businessUnit, entityName) {
 }
 
 async function fillEntityName(page, businessUnit, entityName) {
-  await assertPageAccess(page, 'filling the create entity name');
+  await assertPageAccess(page, 'filling the create name');
   const fieldSelectors = businessUnit.createEntityNameSelectors || [];
 
   for (const selector of fieldSelectors) {
@@ -276,7 +273,7 @@ async function fillEntityName(page, businessUnit, entityName) {
     }
   }
 
-  throw new Error(`Could not find create entity name field. Tried: ${fieldNames.join(', ')}`);
+  throw new Error(`Could not find the create name field. Tried: ${fieldNames.join(', ')}`);
 }
 
 export async function saveCreatedEntity(page, businessUnit, {
@@ -290,6 +287,8 @@ export async function saveCreatedEntity(page, businessUnit, {
     (currentPage) => currentPage.getByRole('link', { name, exact: true }).first(),
   ]);
   const attempts = Math.max(1, Number(businessUnit.createSaveAttempts || 3));
+  const validationRetryLimit = Math.max(1, Number(businessUnit.validationRetryLimit || attempts));
+  const validationRetries = { count: 0 };
   let lastState = null;
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
@@ -298,7 +297,7 @@ export async function saveCreatedEntity(page, businessUnit, {
       return;
     }
     if (lastState.status === 'access-denied') {
-      throw new Error(`ALiS denied access while saving the entity. ${lastState.message}`);
+      throw new Error(`ALiS denied access while saving the registration. ${lastState.message}`);
     }
 
     onSaveAttempt?.();
@@ -311,19 +310,21 @@ export async function saveCreatedEntity(page, businessUnit, {
         return;
       }
       if (lastState.status === 'access-denied') {
-        throw new Error(`ALiS denied access after entity Save. ${lastState.message}`);
+        throw new Error(`ALiS denied access after Save. ${lastState.message}`);
       }
       if (lastState.status === 'validation') {
         if (await recoverCreateValidation(lastState.message, attempt, attempts, {
           repairForm,
           recoverValidation,
+          validationRetries,
+          validationRetryLimit,
         })) {
           continue;
         }
       }
 
       throw new Error(
-        `Could not find create entity Save control. Tried: ${saveNames.join(', ')}. ${lastState.message}`,
+        `Could not find the Save control. Tried: ${saveNames.join(', ')}. ${lastState.message}`,
       );
     }
 
@@ -334,13 +335,15 @@ export async function saveCreatedEntity(page, businessUnit, {
       return;
     }
     if (lastState.status === 'access-denied') {
-      throw new Error(`ALiS denied access after entity Save. ${lastState.message}`);
+      throw new Error(`ALiS denied access after Save. ${lastState.message}`);
     }
 
     if (lastState.status === 'validation') {
       if (await recoverCreateValidation(lastState.message, attempt, attempts, {
         repairForm,
         recoverValidation,
+        validationRetries,
+        validationRetryLimit,
       })) {
         continue;
       }
@@ -355,14 +358,21 @@ export async function saveCreatedEntity(page, businessUnit, {
   }
 
   throw new Error(
-    `Create Save did not reach a persisted profile after ${attempts} attempts. ${lastState?.message || ''}`.trim(),
+    `Save did not reach a persisted registration after ${attempts} attempts. ${lastState?.message || ''}`.trim(),
   );
 }
 
 async function recoverCreateValidation(message, attempt, attempts, {
   repairForm,
   recoverValidation,
+  validationRetries,
+  validationRetryLimit,
 } = {}) {
+  if (validationRetries && validationRetries.count >= validationRetryLimit) {
+    throw new Error(`Registration was not saved after ${validationRetryLimit} validation recovery attempt(s). Validation error: ${message}`);
+  }
+  if (validationRetries) validationRetries.count += 1;
+
   const recovered = attempt < attempts && recoverValidation
     ? await recoverValidation(message)
     : false;
@@ -379,7 +389,7 @@ async function recoverCreateValidation(message, attempt, attempts, {
     return true;
   }
 
-  throw new Error(`Create entity was not saved. Validation error: ${message}`);
+  throw new Error(`Registration was not saved. Validation error: ${message}`);
 }
 
 async function clickCreateSaveControlByDom(page, saveNames) {
@@ -468,60 +478,84 @@ async function waitForCreateSaveOutcome(page, requestedTimeoutMs) {
 }
 
 async function readCreateSaveState(page) {
-  return page.evaluate(() => {
-    const clean = (value) => String(value || '').replace(/\s+/g, ' ').trim();
-    const bodyText = clean(document.body?.innerText);
-    const path = location.pathname;
-    if (/\bAccess Denied\b|You do not have permissions to access this functionality/i.test(bodyText)) {
-      return { status: 'access-denied', message: `URL=${location.href}` };
-    }
-    const saved = (
-      /\/SuccessPage\.aspx$/i.test(path)
-      || /Business Entity has been saved successfully/i.test(bodyText)
-      || (
-        /\bModify Business Entity\b/i.test(bodyText)
-        && /\bReturn to Search\b/i.test(bodyText)
-      )
-    );
-
-    if (saved) {
-      return { status: 'saved', message: `Saved page: ${path}` };
-    }
-
-    const validationPatterns = [
-      /Please review following errors and correct them\.?\s*(.*?)(?:Application Details|Facility Information|Mailing Address|$)/i,
-      /(?:^|\s)((?:[A-Za-z][A-Za-z0-9 #/().'-]*\s+)?is a required field\.?)/i,
-      /(?:^|\s)(Please (?:enter|select|provide)[^.]*\.)/i,
-    ];
-
-    for (const pattern of validationPatterns) {
-      const match = bodyText.match(pattern);
-      const message = clean(match?.[1] || '');
-      if (message && !/^Fields marked with asterisk/i.test(message)) {
-        return { status: 'validation', message };
-      }
-    }
-
-    const stillCreateForm = /\bNew Business Entity\b/i.test(bodyText);
-    const saveVisible = Array.from(document.querySelectorAll('button, a, input[type="submit"]'))
-      .filter((element) => {
-        const style = window.getComputedStyle(element);
-        const rect = element.getBoundingClientRect();
-        return style.display !== 'none'
-          && style.visibility !== 'hidden'
-          && rect.width > 0
-          && rect.height > 0;
-      })
-      .some((element) => /^save$/i.test(clean(element.textContent || element.value)));
-
-    return {
-      status: 'pending',
-      message: `URL=${location.href}, stillCreateForm=${stillCreateForm}, saveVisible=${saveVisible}`,
-    };
-  }).catch(() => ({
+  return page.evaluate(inspectCreatePage).catch(() => ({
     status: 'pending',
     message: `URL=${page.url()}, page state unavailable`,
   }));
+}
+
+function inspectCreatePage() {
+  const clean = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+  const visible = (element) => {
+    if (!element) return false;
+    const style = window.getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
+    return style.display !== 'none'
+      && style.visibility !== 'hidden'
+      && Number(style.opacity) !== 0
+      && rect.width > 0
+      && rect.height > 0;
+  };
+  const bodyTextRaw = String(document.body?.innerText || '');
+  const bodyText = clean(bodyTextRaw);
+  const path = location.pathname;
+
+  if (/\bAccess Denied\b|You do not have permissions to access this functionality/i.test(bodyText)) {
+    return { status: 'access-denied', message: `URL=${location.href}` };
+  }
+
+  const saved = (
+    /\/SuccessPage\.aspx$/i.test(path)
+    || /Business Entity has been saved successfully/i.test(bodyText)
+    || (
+      /\bModify Business Entity\b/i.test(bodyText)
+      && /\bReturn to Search\b/i.test(bodyText)
+    )
+  );
+  if (saved) return { status: 'saved', message: `Saved page: ${path}` };
+
+  const validationMessages = [];
+  const validationItems = document.querySelectorAll(
+    '[role="alert"] li, .alert li, .validation-summary-errors li, .field-validation-error, [data-valmsg-for]',
+  );
+  for (const item of validationItems) {
+    if (!visible(item)) continue;
+    const message = clean(item.innerText || item.textContent);
+    if (message && !/^Fields marked with asterisk|^Please review following errors/i.test(message)) {
+      validationMessages.push(message);
+    }
+  }
+
+  if (!validationMessages.length) {
+    const summaries = document.querySelectorAll('[role="alert"], .alert, .validation-summary-errors');
+    for (const summary of summaries) {
+      if (!visible(summary)) continue;
+      const message = clean(summary.innerText || summary.textContent)
+        .replace(/^Please review following errors and correct them\.?\s*/i, '')
+        .trim();
+      if (message && !/^Fields marked with asterisk/i.test(message)) validationMessages.push(message);
+    }
+  }
+
+  if (!validationMessages.length) {
+    const validationLine = /\bis a required field\.?$|^Please (?:enter|select|provide)[^.]*\.$/i;
+    validationMessages.push(...bodyTextRaw.split(/\r?\n/).map(clean).filter((line) => validationLine.test(line)));
+  }
+
+  const uniqueValidationMessages = [...new Set(validationMessages)];
+  if (uniqueValidationMessages.length) {
+    return { status: 'validation', message: uniqueValidationMessages.join(' | ') };
+  }
+
+  const stillCreateForm = /\bNew Business Entity\b/i.test(bodyText);
+  const saveVisible = Array.from(document.querySelectorAll('button, a, input[type="submit"]'))
+    .filter(visible)
+    .some((element) => /^save$/i.test(clean(element.textContent || element.value)));
+
+  return {
+    status: 'pending',
+    message: `URL=${location.href}, stillCreateForm=${stillCreateForm}, saveVisible=${saveVisible}`,
+  };
 }
 
 async function fillIfVisible(locator, value) {

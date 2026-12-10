@@ -144,12 +144,6 @@ Run isolated regression tests (local synthetic pages; no ALiS accounts created):
 npm --prefix .\tests\ALiS_UserRegistration run validate
 ```
 
-For live navigation and fill-only checks without submitting registration:
-
-```powershell
-node .\tests\ALiS_UserRegistration\tools\check-txoca.js
-```
-
 See `TXOCA-runtime-analysis.md` for the September 11 failure analysis. The observed
 server response does not prove that existing/seeded identities are required. If
 the server rejects correctly posted first-time applicant data, obtain application

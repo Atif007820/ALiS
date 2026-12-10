@@ -81,7 +81,9 @@ export async function createProfile(page, { businessUnit, onProfileCheckpoint })
   await runUiActions(page, businessUnit.profileFields || [], actionContext);
   const stabilizeCreateForm = async () => {
     await waitForAppIdle(page);
-    await ensureUiActionValues(page, businessUnit.profileFields || [], actionContext);
+    await ensureUiActionValues(page, businessUnit.profileFields || [], actionContext, {
+      attempts: Number(businessUnit.fieldStabilityRetryLimit || 3),
+    });
   };
   const prepareCreateFormForSave = async () => {
     await stabilizeCreateForm();
@@ -95,6 +97,8 @@ export async function createProfile(page, { businessUnit, onProfileCheckpoint })
   await prepareCreateFormForSave();
 
   await saveCreatedProfile(page, {
+    retryLimit: businessUnit.profileSaveAttempts,
+    validationRetryLimit: businessUnit.validationRetryLimit,
     onSaveAttempt: () => onProfileCheckpoint?.({ ...profileReference, persistenceUnknown: true }),
     repairForm: prepareCreateFormForSave,
     recoverValidation: async (message) => {
@@ -145,8 +149,16 @@ export async function createProfile(page, { businessUnit, onProfileCheckpoint })
 
 export const createEntity = createProfile;
 
-export async function saveCreatedProfile(page, { repairForm, recoverValidation, onSaveAttempt } = {}) {
-  const attempts = 6;
+export async function saveCreatedProfile(page, {
+  retryLimit,
+  validationRetryLimit,
+  repairForm,
+  recoverValidation,
+  onSaveAttempt,
+} = {}) {
+  const attempts = Math.max(1, Number(retryLimit || 6));
+  const maxValidationRetries = Math.max(1, Number(validationRetryLimit || attempts));
+  let validationRetries = 0;
   let lastState = null;
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
@@ -157,6 +169,10 @@ export async function saveCreatedProfile(page, { repairForm, recoverValidation, 
     }
 
     if (lastState.status === 'validation') {
+      if (validationRetries >= maxValidationRetries) {
+        throw new Error(`Registration was not saved after ${maxValidationRetries} validation recovery attempt(s). Validation error: ${lastState.message}`);
+      }
+      validationRetries += 1;
       const recovered = attempt < attempts && recoverValidation
         ? await recoverValidation(lastState.message)
         : false;
@@ -167,12 +183,12 @@ export async function saveCreatedProfile(page, { repairForm, recoverValidation, 
 
       if (attempt < attempts && repairForm && isRecoverableRequiredFieldValidation(lastState.message)) {
         logger.warn(
-          `Create Save reported required fields before clicking Save on attempt ${attempt}; restoring the configured profile values and retrying.`,
+          `Save reported required fields on attempt ${attempt}; restoring configured values and retrying.`,
         );
         await repairForm();
         continue;
       }
-      throw new Error(`Create profile was not saved. Validation error: ${lastState.message}`);
+      throw new Error(`Registration was not saved. Validation error: ${lastState.message}`);
     }
 
     onSaveAttempt?.();
@@ -181,7 +197,7 @@ export async function saveCreatedProfile(page, { repairForm, recoverValidation, 
       if (lastState.status === 'pending' && /Saved page:/i.test(lastState.message)) {
         return;
       }
-      throw new Error('Could not find individual profile Save control.');
+      throw new Error('Could not find the Save control.');
     }
 
     await waitForAppIdle(page);
@@ -192,6 +208,10 @@ export async function saveCreatedProfile(page, { repairForm, recoverValidation, 
     }
 
     if (lastState.status === 'validation') {
+      if (validationRetries >= maxValidationRetries) {
+        throw new Error(`Registration was not saved after ${maxValidationRetries} validation recovery attempt(s). Validation error: ${lastState.message}`);
+      }
+      validationRetries += 1;
       const recovered = attempt < attempts && recoverValidation
         ? await recoverValidation(lastState.message)
         : false;
@@ -202,20 +222,20 @@ export async function saveCreatedProfile(page, { repairForm, recoverValidation, 
 
       if (attempt < attempts && repairForm && isRecoverableRequiredFieldValidation(lastState.message)) {
         logger.warn(
-          `Create Save reported required fields after a dynamic refresh on attempt ${attempt}; restoring the configured profile values and retrying.`,
+          `Save reported required fields after a dynamic refresh on attempt ${attempt}; restoring configured values and retrying.`,
         );
         await repairForm();
         continue;
       }
 
-      throw new Error(`Create profile was not saved. Validation error: ${lastState.message}`);
+      throw new Error(`Registration was not saved. Validation error: ${lastState.message}`);
     }
 
-    throw new Error(`Profile Save persistence could not be confirmed; refusing to submit Save again. ${lastState.message}`);
+    throw new Error(`Save persistence could not be confirmed; refusing to submit Save again. ${lastState.message}`);
   }
 
   throw new Error(
-    `Create Save did not reach a persisted individual profile after ${attempts} attempts. ${lastState?.message || ''}`.trim(),
+    `Save did not reach a persisted registration after ${attempts} attempts. ${lastState?.message || ''}`.trim(),
   );
 }
 
@@ -225,7 +245,7 @@ async function waitForCreateSaveResult(page) {
   do {
     state = await readCreateSaveState(page);
     if (state.status !== 'pending') return state;
-    await waitForPageTimeout(page, 250, 'confirming profile Save persistence');
+    await waitForPageTimeout(page, 250, 'confirming Save persistence');
   } while (Date.now() < deadline);
   return state;
 }
@@ -245,7 +265,7 @@ async function clickSave(page) {
       return true;
     }
 
-    await waitForPageTimeout(page, 300, 'waiting for individual profile Save control');
+    await waitForPageTimeout(page, 300, 'waiting for the Save control');
     await waitForAppIdle(page).catch(() => {});
   }
 

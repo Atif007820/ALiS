@@ -1514,6 +1514,10 @@ async function checkConfiguredRadio(page, action) {
     exact: action.exact ?? false,
   }).first());
 
+  // A hover menu can remain open over the form after navigation and block a
+  // valid radio control. Move the pointer into a neutral corner before retrying.
+  await movePointerOffNavigation(page);
+
   for (const locator of locators) {
     if (await checkRadioLocator(locator, Math.min(timeoutMs, 5_000))) {
       return;
@@ -1566,11 +1570,32 @@ async function checkRadioLocator(locator, timeoutMs) {
     }
 
     await locator.waitFor({ state: 'visible', timeout: timeoutMs });
-    await locator.check();
-    return true;
+    try {
+      await locator.check({ timeout: timeoutMs });
+      return true;
+    } catch {
+      // Some ALiS builds expose custom elements with role="radio" rather than
+      // native inputs. A normal click supports both; force is only a fallback
+      // for an overlay that remains after the pointer has moved away.
+      try {
+        await locator.click({ timeout: timeoutMs });
+      } catch {
+        await locator.click({ timeout: timeoutMs, force: true });
+      }
+      const checked = await locator.isChecked().catch(() => null);
+      const ariaChecked = await locator.getAttribute('aria-checked').catch(() => null);
+      return checked === true || ariaChecked === 'true' || (checked === null && ariaChecked === null);
+    }
   } catch {
     return false;
   }
+}
+
+async function movePointerOffNavigation(page) {
+  const viewport = page.viewportSize();
+  const x = Math.max(1, (viewport?.width || 1920) - 8);
+  const y = Math.max(1, (viewport?.height || 1080) - 8);
+  await page.mouse.move(x, y).catch(() => {});
 }
 
 async function checkBoxLocator(locator, timeoutMs) {
@@ -1642,7 +1667,7 @@ async function checkboxExistsOnPage(page, action) {
 async function findRadioMatch(page, action) {
   return page.evaluate(({ name, exact }) => {
     const wanted = normalize(name);
-    const radios = Array.from(document.querySelectorAll('input[type="radio"]'));
+    const radios = Array.from(document.querySelectorAll('input[type="radio"], [role="radio"]'));
     const options = radios.map((radio, index) => radioTexts(radio).at(-1) || `Radio ${index + 1}`);
     const index = radios.findIndex((radio) => (
       !radio.disabled
@@ -1660,8 +1685,9 @@ async function findRadioMatch(page, action) {
         .map((id) => document.getElementById(id)?.textContent);
       const cell = radio.closest('td, th');
       const row = radio.closest('tr');
-      const rowHasSingleRadio = row?.querySelectorAll('input[type="radio"]').length === 1;
-      const localCellText = cell?.querySelectorAll('input[type="radio"]').length === 1
+      const radioSelector = 'input[type="radio"], [role="radio"]';
+      const rowHasSingleRadio = row?.querySelectorAll(radioSelector).length === 1;
+      const localCellText = cell?.querySelectorAll(radioSelector).length === 1
         ? cell.textContent
         : '';
 
@@ -1693,14 +1719,16 @@ async function findRadioMatch(page, action) {
 
 async function checkRadioByDomText(page, index) {
   return page.evaluate((radioIndex) => {
-    const radio = document.querySelectorAll('input[type="radio"]')[radioIndex];
-    if (!radio || radio.disabled) {
+    const radio = document.querySelectorAll('input[type="radio"], [role="radio"]')[radioIndex];
+    if (!radio || radio.disabled || radio.getAttribute('aria-disabled') === 'true') {
       return false;
     }
 
     radio.scrollIntoView({ block: 'center', inline: 'nearest' });
     radio.click();
-    radio.checked = true;
+    if (radio instanceof HTMLInputElement && radio.type === 'radio') {
+      radio.checked = true;
+    }
     radio.dispatchEvent(new Event('input', { bubbles: true }));
     radio.dispatchEvent(new Event('change', { bubbles: true }));
     return true;
@@ -1795,7 +1823,38 @@ async function selectConfiguredOption(locator, action, value, context) {
     }
   }
 
-  await locator.selectOption(selectedOption);
+  const selectionTimeout = Number(action.timeoutMs || 0);
+  const configuredAttempts = Number(action.selectAttempts || (action.verifyValue ? 2 : 1));
+  const selectionAttempts = Number.isSafeInteger(configuredAttempts) && configuredAttempts > 0
+    ? configuredAttempts
+    : 1;
+  const selectorHint = action.selector || action.label || action.name || 'select control';
+  const optionHint = selectedValue || JSON.stringify(selectedOption);
+  let selectionError;
+
+  for (let attempt = 1; attempt <= selectionAttempts; attempt += 1) {
+    try {
+      await locator.selectOption(selectedOption, selectionTimeout > 0 ? { timeout: selectionTimeout } : {});
+      selectionError = null;
+      break;
+    } catch (error) {
+      selectionError = error;
+      if (attempt < selectionAttempts) {
+        // State-dependent selects can briefly detach or disable during an
+        // ASP.NET refresh. Wait for that refresh, then retry the same choice.
+        await waitForAspNetPostback(locator.page(), {
+          minimumWaitMs: 250,
+          timeoutMs: selectionTimeout || 15_000,
+        });
+      }
+    }
+  }
+
+  if (selectionError) {
+    throw new Error(
+      `Could not select option "${optionHint}" from "${selectorHint}" after ${selectionAttempts} attempt(s): ${selectionError.message}`,
+    );
+  }
 
   if (action.syncSelectedAttribute && selectedValue) {
     await syncSelectedAttribute(locator, selectedValue, { dispatchEvents: false });

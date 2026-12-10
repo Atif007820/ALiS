@@ -1,0 +1,103 @@
+Run these commands from:
+cd C:\Users\mohd.jamal\Downloads\Playwright\tests\UserRegistration_AdminSide
+
+Open the latest Playwright report manually:
+npm run report
+
+Latest report files:
+test-results\latest-registration-report.xlsx
+playwright-report\index.html
+playwright-report\latest-registration-report.xlsx
+
+Set `openPlaywrightReport` and `openExcelReport` independently in
+config/runSettings.json to control automatic opening after each run.
+
+============================================================
+VALIDATION AND LIST COMMANDS
+============================================================
+
+Validate site/product mappings, source data, strategies and runtime settings:
+npm run validate
+
+List all tests and effective URLs without creating records:
+npm run register:list -- --site ALL --product ALL
+npm run register -- --list --site ALL --product ALL
+
+List selected NVRCP products:
+npm run register:list -- --site NVRCP --product MQSA,MAMMO
+
+============================================================
+VERSION OVERRIDE
+============================================================
+
+Set the global application version in config/runSettings.json:
+"globalVersionOverride": { "enabled": true, "version": "11.4.43.05" }
+
+Only the version in each ALiS application folder changes. Site, server,
+application prefix and login-page path remain in config/urls.js.
+
+============================================================
+NPM RUN REGISTER COMMANDS
+============================================================
+
+All products for one site:
+npm run register -- --site DPBH --product ALL
+npm run register -- --site NJ --product ALL
+npm run register -- --site LNI --product ALL
+npm run register -- --site NVRCP --product ALL
+
+DPBH products:
+npm run register -- --site DPBH --product CCP
+npm run register -- --site DPBH --product EHS
+npm run register -- --site DPBH --product HF
+npm run register -- --site DPBH --product KPS
+npm run register -- --site DPBH --product ML
+
+NJ products:
+npm run register -- --site NJ --product BB
+npm run register -- --site NJ --product CLAB
+npm run register -- --site NJ --product ESF
+npm run register -- --site NJ --product HMB
+
+LNI products:
+npm run register -- --site LNI --product CL
+npm run register -- --site LNI --product HLS
+npm run register -- --site LNI --product CONV_BO
+npm run register -- --site LNI --product CONV_CC
+npm run register -- --site LNI --product CONV_PM
+
+LNI crane products:
+npm run register -- --site LNI --product CRN_CE
+npm run register -- --site LNI --product CRN_PC
+npm run register -- --site LNI --product CRN_CO
+
+NVRCP products:
+npm run register -- --site NVRCP --product MQSA
+npm run register -- --site NVRCP --product RM
+npm run register -- --site NVRCP --product RPM
+npm run register -- --site NVRCP --product MAMMO
+
+Headed examples:
+npm run register -- --site DPBH --product HF --headed
+npm run register -- --site NVRCP --product MAMMO --headed
+
+Parallel examples:
+npm run register -- --site DPBH --product ALL --parallel 4
+npm run register -- --site ALL --product ALL --parallel 4
+
+============================================================
+NOTES
+============================================================
+
+- Each site has one configured URL; --env is not supported.
+- Conveyance and crane products all use the single --site LNI entry.
+- CRN_CE, CRN_PC, and CRN_CO are aliases for their descriptive CRN product keys.
+- NVRCP product MQSA uses source key MAMMO.
+- All workflows stop at initial Save and do not search or open Modify.
+- Credentials are in config/editableData.js and are excluded from reports.
+- The Playwright report uses the `AllUserRegistration` heading and shows Site,
+  Site Key, Login URL, URL Version, Version Source, Product, Product Key and Name.
+- Excel contains Summary and Registration Results worksheets. Whole-test retries
+  are configured with `retries` (default 0); `retryLimit`, `profileRetryLimit`,
+  `validationRetryLimit` and `formStabilityRetryLimit` control bounded form
+  recovery in config/runSettings.json.
